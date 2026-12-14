@@ -1,0 +1,394 @@
+InterpretadorJS.gd
+
+extends RefCounted
+
+const MAX_ITERACOES := 500
+
+var fila_acoes: Array[Dictionary] = []
+var erro: String = ""
+var variaveis: Dictionary = {}
+var objetos_mapa: Dictionary = {}
+
+func compilar(codigo: String, lista_objetos: Array[Node]) -> bool:
+	fila_acoes.clear()
+	variaveis.clear()
+	objetos_mapa.clear()
+	erro = ""
+
+	for obj in lista_objetos:
+		if obj != null and "nome_no_codigo" in obj:
+			objetos_mapa[str(obj.nome_no_codigo)] = obj
+
+	var linhas_raw := codigo.split("\n")
+	var linhas: Array[Dictionary] = []
+	for i in range(linhas_raw.size()):
+		var txt := _remover_comentario(linhas_raw[i]).strip_edges()
+		if txt != "":
+			linhas.append({"texto": txt, "num": i})
+
+	_executar_bloco(linhas, 0, linhas.size())
+	return erro == ""
+
+func _executar_bloco(linhas: Array[Dictionary], inicio: int, fim: int) -> int:
+	var idx := inicio
+	while idx < fim and erro == "":
+		var linha: String = linhas[idx]["texto"]
+		var num_linha: int = linhas[idx]["num"]
+
+		# Ignora chaves soltas
+		if linha == "{" or linha == "}":
+			idx += 1
+			continue
+
+		# 1. Declaração de variáveis (let, const, var)
+		if linha.begins_with("let ") or linha.begins_with("const ") or linha.begins_with("var "):
+			var decl := linha.trim_suffix(";").substr(linha.find(" ") + 1).strip_edges()
+			_atribuir_variavel(decl, num_linha)
+			idx += 1
+
+		# 2. Incremento/decremento isolado (i++; ou i--;)
+		elif linha.trim_suffix(";").ends_with("++") or linha.trim_suffix(";").ends_with("--"):
+			_executar_incremento(linha.trim_suffix(";"), num_linha)
+			idx += 1
+
+		# 3. Reatribuição de variável (x = 10; ou x += 2;)
+		elif _eh_atribuicao(linha) and not linha.begins_with("if") and not linha.begins_with("while") and not linha.begins_with("for"):
+			_atribuir_variavel(linha.trim_suffix(";"), num_linha)
+			idx += 1
+
+		# 4. Loop FOR
+		elif linha.begins_with("for"):
+			var fim_bloco := _encontrar_fim_bloco(linhas, idx)
+			if fim_bloco == -1:
+				erro = "Linha %d: faltou fechar '}' no for." % (num_linha + 1)
+				return fim
+			var inicio_corpo := _pular_chave_abertura(linhas, idx + 1, fim_bloco)
+			_executar_for(linha, num_linha, linhas, inicio_corpo, fim_bloco)
+			idx = fim_bloco + 1
+
+		# 5. Loop WHILE
+		elif linha.begins_with("while"):
+			var fim_bloco := _encontrar_fim_bloco(linhas, idx)
+			if fim_bloco == -1:
+				erro = "Linha %d: faltou fechar '}' no while." % (num_linha + 1)
+				return fim
+			var inicio_corpo := _pular_chave_abertura(linhas, idx + 1, fim_bloco)
+			var cond := _extrair_parenteses(linha)
+			var guard := 0
+			while _avaliar(cond, num_linha) == true and erro == "":
+				guard += 1
+				if guard > MAX_ITERACOES:
+					erro = "Linha %d: loop infinito (limite de %d passos)." % [num_linha + 1, MAX_ITERACOES]
+					return fim
+				_executar_bloco(linhas, inicio_corpo, fim_bloco)
+			idx = fim_bloco + 1
+
+		# 6. Condicional IF / ELSE
+		elif linha.begins_with("if"):
+			var fim_if := _encontrar_fim_bloco(linhas, idx)
+			if fim_if == -1:
+				erro = "Linha %d: faltou fechar '}' no if." % (num_linha + 1)
+				return fim
+
+			var inicio_corpo_if := _pular_chave_abertura(linhas, idx + 1, fim_if)
+			var cond := _extrair_parenteses(linha)
+			var val_cond: Variant = _avaliar(cond, num_linha)
+			var resultado_if: bool = bool(val_cond) if val_cond != null else false
+
+			var tem_else := false
+			var fim_else := -1
+			var idx_else := fim_if + 1
+			if idx_else < fim and linhas[idx_else]["texto"].begins_with("else"):
+				tem_else = true
+				fim_else = _encontrar_fim_bloco(linhas, idx_else)
+				if fim_else == -1:
+					erro = "Linha %d: faltou fechar '}' no else." % (linhas[idx_else]["num"] + 1)
+					return fim
+
+			if resultado_if:
+				_executar_bloco(linhas, inicio_corpo_if, fim_if)
+			elif tem_else:
+				var inicio_corpo_else := _pular_chave_abertura(linhas, idx_else + 1, fim_else)
+				_executar_bloco(linhas, inicio_corpo_else, fim_else)
+
+			idx = (fim_else + 1) if tem_else else (fim_if + 1)
+
+		# 7. Chamadas de função (console.log(...) ou objeto.metodo(...))
+		elif "(" in linha and ")" in linha:
+			_enfileirar_chamada(linha.trim_suffix(";"), num_linha)
+			idx += 1
+
+		else:
+			erro = "Linha %d: comando não reconhecido '%s'." % [num_linha + 1, linha]
+			return fim
+
+	return idx
+
+func _executar_for(cabecalho: String, num_linha: int, linhas: Array[Dictionary], inicio: int, fim: int) -> void:
+	var dentro := _extrair_parenteses(cabecalho)
+	var partes := dentro.split(";")
+	if partes.size() != 3:
+		erro = "Linha %d: sintaxe do 'for' inválida. Use: for (let i = 0; i < 3; i++)" % (num_linha + 1)
+		return
+
+	var init := partes[0].strip_edges()
+	if init.begins_with("let ") or init.begins_with("var ") or init.begins_with("const "):
+		init = init.substr(init.find(" ") + 1).strip_edges()
+	if init != "":
+		_atribuir_variavel(init, num_linha)
+
+	var cond := partes[1].strip_edges()
+	var inc := partes[2].strip_edges()
+	var guard := 0
+
+	while _avaliar(cond, num_linha) == true and erro == "":
+		guard += 1
+		if guard > MAX_ITERACOES:
+			erro = "Linha %d: loop 'for' excedeu o limite de %d passos." % [num_linha + 1, MAX_ITERACOES]
+			return
+		_executar_bloco(linhas, inicio, fim)
+		if erro != "":
+			return
+		if inc.ends_with("++") or inc.ends_with("--"):
+			_executar_incremento(inc, num_linha)
+		elif inc != "":
+			_atribuir_variavel(inc, num_linha)
+
+func _enfileirar_chamada(linha: String, num_linha: int) -> void:
+	var pos_abre := linha.find("(")
+	var cabecalho := linha.substr(0, pos_abre).strip_edges()
+	var arg_str := _extrair_parenteses(linha)
+
+	# Caso 1: console.log(...)
+	if cabecalho == "console.log":
+		if arg_str == "":
+			fila_acoes.append({
+				"tipo": "console_log",
+				"mensagem": "",
+				"linha": num_linha
+			})
+			return
+
+		var val = _avaliar(arg_str, num_linha)
+		if erro == "":
+			fila_acoes.append({
+				"tipo": "console_log",
+				"mensagem": str(val),
+				"linha": num_linha
+			})
+		return
+
+	# Caso 2: objeto.metodo(...)
+	if not "." in cabecalho:
+		erro = "Linha %d: use 'console.log(\"texto\")' ou 'objeto.funcao()'." % (num_linha + 1)
+		return
+
+	var partes := cabecalho.split(".")
+	if partes.size() != 2:
+		erro = "Linha %d: chamada inválida '%s'." % [num_linha + 1, cabecalho]
+		return
+
+	var nome_obj := partes[0].strip_edges()
+	var nome_metodo := partes[1].strip_edges()
+
+	if not objetos_mapa.has(nome_obj):
+		erro = "Linha %d: objeto '%s' não encontrado neste desafio." % [num_linha + 1, nome_obj]
+		return
+
+	var alvo: Node = objetos_mapa[nome_obj]
+	if not alvo.has_method(nome_metodo):
+		erro = "Linha %d: '%s' não possui a função '%s()'." % [num_linha + 1, nome_obj, nome_metodo]
+		return
+
+	var args: Array = []
+	if arg_str != "":
+		for item in _dividir_argumentos(arg_str):
+			var avaliado = _avaliar(item, num_linha)
+			if erro != "":
+				return
+			args.append(avaliado)
+
+	fila_acoes.append({
+		"tipo": "metodo",
+		"alvo": alvo,
+		"metodo": nome_metodo,
+		"args": args,
+		"linha": num_linha
+	})
+
+func _atribuir_variavel(expr_atrib: String, num_linha: int) -> void:
+	for op: String in ["+=", "-=", "*=", "/="]:
+		var pos_op := expr_atrib.find(op)
+		if pos_op != -1:
+			var nome_var := expr_atrib.substr(0, pos_op).strip_edges()
+			var resto := expr_atrib.substr(pos_op + 2).strip_edges()
+			var sinal: String = op.substr(0, 1)
+			var val_composto = _avaliar("%s %s (%s)" % [nome_var, sinal, resto], num_linha)
+			if erro == "":
+				variaveis[nome_var] = val_composto
+			return
+
+	var sep := expr_atrib.find("=")
+	if sep == -1:
+		erro = "Linha %d: atribuição inválida '%s'." % [num_linha + 1, expr_atrib]
+		return
+
+	var nome := expr_atrib.substr(0, sep).strip_edges()
+	var valor_expr := expr_atrib.substr(sep + 1).strip_edges()
+	if nome == "" or valor_expr == "":
+		erro = "Linha %d: atribuição incompleta." % (num_linha + 1)
+		return
+
+	var val = _avaliar(valor_expr, num_linha)
+	if erro == "":
+		variaveis[nome] = val
+
+func _executar_incremento(expr_inc: String, num_linha: int) -> void:
+	var clean := expr_inc.strip_edges()
+	if clean.ends_with("++"):
+		var v := clean.trim_suffix("++").strip_edges()
+		_atribuir_variavel("%s = %s + 1" % [v, v], num_linha)
+	elif clean.ends_with("--"):
+		var v := clean.trim_suffix("--").strip_edges()
+		_atribuir_variavel("%s = %s - 1" % [v, v], num_linha)
+
+func _avaliar(expr_texto: String, num_linha: int) -> Variant:
+	var expr := Expression.new()
+	var nomes := PackedStringArray()
+	var valores := []
+
+	for k in variaveis.keys():
+		nomes.append(str(k))
+		valores.append(variaveis[k])
+	for obj_nome in objetos_mapa.keys():
+		nomes.append(str(obj_nome))
+		valores.append(objetos_mapa[obj_nome])
+
+	var texto_parse := _normalizar_expressao(expr_texto)
+
+	if expr.parse(texto_parse, nomes) != OK:
+		erro = "Linha %d: erro de sintaxe em '%s'." % [num_linha + 1, expr_texto]
+		return null
+
+	var res = expr.execute(valores, null, false)
+	if expr.has_execute_failed():
+		erro = "Linha %d: não foi possível calcular '%s'." % [num_linha + 1, expr_texto]
+		return null
+	return res
+
+# --- Utilitários de Parsing ---
+
+func _normalizar_expressao(texto: String) -> String:
+	var resultado := ""
+	var em_aspas_duplas := false
+	var em_aspas_simples := false
+	var i := 0
+
+	while i < texto.length():
+		var c := texto[i]
+
+		if c == '"' and not em_aspas_simples:
+			em_aspas_duplas = not em_aspas_duplas
+			resultado += c
+		elif c == "'" and not em_aspas_duplas:
+			em_aspas_simples = not em_aspas_simples
+			resultado += '"' # Converte aspas simples JS para duplas do GDScript
+		elif not em_aspas_duplas and not em_aspas_simples:
+			if texto.substr(i, 3) == "===":
+				resultado += "=="
+				i += 2
+			elif texto.substr(i, 3) == "!==":
+				resultado += "!="
+				i += 2
+			else:
+				resultado += c
+		else:
+			resultado += c
+		i += 1
+
+	return resultado
+
+func _remover_comentario(linha: String) -> String:
+	var em_aspas_duplas := false
+	var em_aspas_simples := false
+
+	for i in range(linha.length()):
+		var c := linha[i]
+		if c == '"' and not em_aspas_simples:
+			em_aspas_duplas = not em_aspas_duplas
+		elif c == "'" and not em_aspas_duplas:
+			em_aspas_simples = not em_aspas_simples
+		elif not em_aspas_duplas and not em_aspas_simples:
+			if c == "/" and i + 1 < linha.length() and linha[i + 1] == "/":
+				return linha.substr(0, i)
+	return linha
+
+func _eh_atribuicao(linha: String) -> bool:
+	var em_aspas_duplas := false
+	var em_aspas_simples := false
+
+	for i in range(linha.length()):
+		var c := linha[i]
+		if c == '"' and not em_aspas_simples:
+			em_aspas_duplas = not em_aspas_duplas
+		elif c == "'" and not em_aspas_duplas:
+			em_aspas_simples = not em_aspas_simples
+		elif not em_aspas_duplas and not em_aspas_simples and c == "=":
+			var ant := linha[i - 1] if i > 0 else ""
+			var prox := linha[i + 1] if i + 1 < linha.length() else ""
+			if ant not in ["=", "!", "<", ">"] and prox != "=":
+				return true
+	return false
+
+func _dividir_argumentos(arg_str: String) -> Array[String]:
+	var lista: Array[String] = []
+	var atual := ""
+	var nivel_paren := 0
+	var em_aspas_duplas := false
+	var em_aspas_simples := false
+
+	for i in range(arg_str.length()):
+		var c := arg_str[i]
+		if c == '"' and not em_aspas_simples:
+			em_aspas_duplas = not em_aspas_duplas
+		elif c == "'" and not em_aspas_duplas:
+			em_aspas_simples = not em_aspas_simples
+		elif not em_aspas_duplas and not em_aspas_simples:
+			if c == "(":
+				nivel_paren += 1
+			elif c == ")":
+				nivel_paren -= 1
+			elif c == "," and nivel_paren == 0:
+				lista.append(atual.strip_edges())
+				atual = ""
+				continue
+		atual += c
+
+	if atual.strip_edges() != "":
+		lista.append(atual.strip_edges())
+	return lista
+
+func _extrair_parenteses(texto: String) -> String:
+	var ini := texto.find("(")
+	var fim := texto.rfind(")")
+	if ini == -1 or fim == -1 or fim <= ini:
+		return ""
+	return texto.substr(ini + 1, fim - ini - 1).strip_edges()
+
+func _encontrar_fim_bloco(linhas: Array[Dictionary], inicio: int) -> int:
+	var nivel := 0
+	var abriu_bloco := false
+	for i in range(inicio, linhas.size()):
+		var t: String = linhas[i]["texto"]
+		nivel += t.count("{")
+		if nivel > 0:
+			abriu_bloco = true
+		nivel -= t.count("}")
+		if abriu_bloco and nivel == 0:
+			return i
+	return -1
+
+func _pular_chave_abertura(linhas: Array[Dictionary], indice: int, limite: int) -> int:
+	if indice < limite and linhas[indice]["texto"] == "{":
+		return indice + 1
+	return indice

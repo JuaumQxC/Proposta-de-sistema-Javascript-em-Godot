@@ -1,0 +1,181 @@
+editor.gd
+
+#extends CanvasLayer
+#
+#@export var jogador: CharacterBody2D
+#@onready var janela_codigo: PanelContainer = $JanelaCodigo
+#@onready var code_edit: CodeEdit = $JanelaCodigo/VBoxContainer/CodeEdit
+#
+#func _ready() -> void:
+	#janela_codigo.visible = false
+#
+#func _input(event: InputEvent) -> void:
+	#if event.is_action_pressed("abrir_terminal"):
+		#alternar_editor()
+#
+#func alternar_editor() -> void:
+	#janela_codigo.visible = !janela_codigo.visible	
+	#
+	#if jogador:
+		#jogador.travado = janela_codigo.visible
+		#
+	#if janela_codigo.visible:
+		#code_edit.grab_focus()
+	#else:
+		#code_edit.release_focus()
+
+extends CanvasLayer
+
+@export var jogador: CharacterBody2D
+
+@onready var janela_codigo: PanelContainer = $JanelaCodigo
+@onready var topbar: HBoxContainer = get_node_or_null("JanelaCodigo/VBoxContainer/Topbar")
+@onready var code_edit: CodeEdit = $JanelaCodigo/VBoxContainer/CodeEdit
+@onready var console_output: RichTextLabel = get_node_or_null("JanelaCodigo/VBoxContainer/ConsoleOutput")
+@onready var btn_executar: Button = get_node_or_null("JanelaCodigo/VBoxContainer/Topbar/BtnExecutar")
+@onready var btn_parar: Button = get_node_or_null("JanelaCodigo/VBoxContainer/Topbar/BtnParar")
+
+const InterpretadorJS = preload("res://scripts/InterpretadorJS.gd")
+var interpretador := InterpretadorJS.new()
+var fila: Array[Dictionary] = []
+var timer_passo: Timer
+var arrastando := false
+
+func _ready() -> void:
+	janela_codigo.visible = false
+
+	timer_passo = Timer.new()
+	timer_passo.wait_time = 0.35
+	timer_passo.one_shot = true
+	timer_passo.timeout.connect(_executar_proxima_acao)
+	add_child(timer_passo)
+
+	if btn_executar:
+		btn_executar.pressed.connect(_on_executar_pressed)
+	if btn_parar:
+		btn_parar.pressed.connect(_on_parar_pressed)
+	if topbar:
+		topbar.gui_input.connect(_on_top_bar_gui_input)
+
+	if console_output:
+		console_output.bbcode_enabled = true # Garante que a cor vermelha funcione
+
+	if code_edit:
+		_configurar_syntax_highlight()
+		code_edit.text = """// Desafio 1: A ponte esta levantada!
+// Use console.log("abaixar") para liberar a passagem.
+
+"""
+
+func _input(event: InputEvent) -> void:
+	if event.is_action_pressed("abrir_terminal"):
+		alternar_editor()
+	
+func alternar_editor() -> void:
+	janela_codigo.visible = !janela_codigo.visible
+	
+	if jogador:
+		jogador.travado = janela_codigo.visible
+		
+	if janela_codigo.visible:
+		code_edit.grab_focus()
+	else:
+		code_edit.release_focus()
+
+func _on_executar_pressed() -> void:
+	timer_passo.stop()
+	_limpar_destaque_linhas()
+	if console_output:
+		console_output.text = ""
+
+	var objetos := get_tree().get_nodes_in_group("objetos_programaveis")
+
+	if not interpretador.compilar(code_edit.text, objetos):
+		if console_output:
+			console_output.text = "[color=#ff6b6b]Erro: %s[/color]" % interpretador.erro
+		return
+
+	fila = interpretador.fila_acoes.duplicate()
+	if fila.is_empty():
+		return
+
+	_executar_proxima_acao()
+
+func _executar_proxima_acao() -> void:
+	_limpar_destaque_linhas()
+
+	if fila.is_empty():
+		if console_output:
+			console_output.text += "[color=#6bcf7f]Execução concluída![/color]\n"
+		return
+
+	var acao: Dictionary = fila.pop_front()
+	var linha: int = acao.get("linha", -1)
+	if linha >= 0 and linha < code_edit.get_line_count():
+		code_edit.set_line_background_color(linha, Color(1.0, 0.85, 0.2, 0.2))
+
+	# === É AQUI QUE ENTRA O CÓDIGO DO console.log E DA MENSAGEM EM VERMELHO ===
+	if acao.get("tipo") == "console_log":
+		var msg: String = acao["mensagem"]
+		if console_output:
+			console_output.text += "> %s\n" % msg
+		for obj in get_tree().get_nodes_in_group("objetos_programaveis"):
+			if obj.has_method("on_console_log"):
+				var erro_obj = obj.on_console_log(msg)
+				if erro_obj is String and erro_obj != "":
+					fila.clear()
+					if console_output:
+						console_output.text += "[color=#ff6b6b]Erro: %s[/color]\n" % erro_obj
+					return
+		timer_passo.start()
+		return
+	# =========================================================================
+
+	var alvo: Node = acao["alvo"]
+	var metodo: String = acao["metodo"]
+	var args: Array = acao["args"]
+
+	var msg_erro = alvo.callv(metodo, args)
+	if msg_erro is String and msg_erro != "":
+		fila.clear()
+		if console_output:
+			console_output.text += "[color=#ff6b6b]%s[/color]\n" % msg_erro
+		return
+
+	timer_passo.start()
+
+func _on_parar_pressed() -> void:
+	timer_passo.stop()
+	fila.clear()
+	_limpar_destaque_linhas()
+	for obj in get_tree().get_nodes_in_group("objetos_programaveis"):
+		if obj.has_method("resetar"):
+			obj.resetar()
+
+func _limpar_destaque_linhas() -> void:
+	for i in range(code_edit.get_line_count()):
+		code_edit.set_line_background_color(i, Color(0, 0, 0, 0))
+
+func _on_top_bar_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		arrastando = event.pressed
+	elif event is InputEventMouseMotion and arrastando:
+		janela_codigo.position += event.relative
+
+func _configurar_syntax_highlight() -> void:
+	var hl := CodeHighlighter.new()
+	hl.number_color = Color("#b5cea8")
+	hl.symbol_color = Color("#d4d4d4")
+	hl.function_color = Color("#dcdcaa")
+	hl.member_variable_color = Color("#9cdcfe")
+
+	for kw in ["let", "const", "var", "if", "else", "for", "while", "true", "false"]:
+		hl.add_keyword_color(kw, Color("#569cd6"))
+
+	for obj in ["ponte", "porta", "plataforma", "painel", "console"]:
+		hl.add_keyword_color(obj, Color("#4ec9b0"))
+
+	hl.add_color_region('"', '"', Color("#ce9178"))
+	hl.add_color_region("'", "'", Color("#ce9178"))
+	hl.add_color_region("//", "", Color("#6a9955"), true)
+	code_edit.syntax_highlighter = hl

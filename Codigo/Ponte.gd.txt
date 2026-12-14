@@ -1,0 +1,48 @@
+Ponte.gd
+
+extends AnimatableBody2D
+
+@export var nome_no_codigo: String = "ponte"
+var abaixada := false
+
+func _ready() -> void:
+	add_to_group("objetos_programaveis")
+	# Começa levantada na vertical
+	rotation_degrees = -90.0
+	abaixada = false
+
+func resetar() -> void:
+	abaixada = false
+	var tween := create_tween()
+	tween.tween_property(self, "rotation_degrees", -90.0, 0.3)
+
+# Reage aos comandos enviados pelo console.log() no terminal
+func on_console_log(mensagem: String) -> String:
+	var comando := mensagem.strip_edges().to_lower()
+	
+	if comando == "abaixar":
+		if not abaixada:
+			abaixada = true
+			var tween := create_tween()
+			tween.set_trans(Tween.TRANS_BOUNCE)
+			tween.set_ease(Tween.EASE_OUT)
+			tween.tween_property(self, "rotation_degrees", 0.0, 0.6)
+		return ""
+		
+	elif comando == "levantar":
+		if abaixada:
+			abaixada = false
+			var tween := create_tween()
+			tween.tween_property(self, "rotation_degrees", -90.0, 0.4)
+		return ""
+		
+	else:
+		return "Comando '%s' desconhecido. Tente Novamente." % mensagem
+
+
+func _on_area_2d_body_entered(body: Node2D) -> void:
+	pass # Replace with function body.
+
+
+func _on_area_2d_body_exited(body: Node2D) -> void:
+	pass # Replace with function body.

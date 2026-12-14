@@ -1,0 +1,83 @@
+Jogador.gd
+
+extends CharacterBody2D
+
+
+const SPEED = 200.0
+const JUMP_FORCE = -400.0
+const ACELERACAO = 1500.0
+const ADERENCIA = 2000.0
+
+enum State {IDLE, ANDAR, PULAR, CAIR, DANO, MORTE}
+
+var estado_Atual: State = State.IDLE
+var travado := false
+
+@onready var remote_transform_2d: RemoteTransform2D = $RemoteTransform2D
+@onready var animacao: AnimatedSprite2D = $Animacao
+
+func _ready() -> void:
+	var camera = get_tree().get_first_node_in_group("main_camera")
+	if camera:
+		remote_transform_2d.remote_path = camera.get_path()
+
+func _physics_process(delta: float) -> void:
+	# Add the gravity.
+	if not is_on_floor():
+		velocity += get_gravity() * delta
+	
+	if travado:
+		velocity.x = move_toward(velocity.x, 0, ADERENCIA * delta)
+		estado_Atual = State.IDLE if is_on_floor() else State.CAIR
+		animacao_estado()
+		move_and_slide()
+		return
+
+	# Handle jump.
+	if Input.is_action_just_pressed("ui_accept") and is_on_floor():
+		velocity.y = JUMP_FORCE
+
+	if Input.is_action_just_released("ui_accept") and velocity.y < 0:
+		velocity.y *= 0.5
+		
+	# Get the input direction and handle the movement/deceleration.
+	# As good practice, you should replace UI actions with custom gameplay actions.
+	var direction := Input.get_axis("ui_left", "ui_right")
+	if direction:
+		velocity.x = move_toward(velocity.x, direction * SPEED, ACELERACAO * delta)
+	else:
+		velocity.x = move_toward(velocity.x, 0, ADERENCIA * delta)
+	
+	atualizar_estado(direction)
+	animacao_estado()
+	move_and_slide()
+
+
+func atualizar_estado(direction: float) -> void:
+	if direction > 0:
+		animacao.flip_h = false
+	elif direction < 0:
+		animacao.flip_h = true
+	
+	if not is_on_floor():
+		if velocity.y < 0:
+			estado_Atual = State.PULAR
+		else:
+			estado_Atual = State.CAIR
+	else:
+		if direction != 0:
+			estado_Atual = State.ANDAR
+		else:
+			estado_Atual = State.IDLE
+			
+func animacao_estado() -> void:
+	if not animacao:
+		return
+	
+	match estado_Atual:
+		State.IDLE: animacao.play("idle")
+		State.ANDAR: animacao.play("andar")
+		State.PULAR: animacao.play("Pular")
+		State.CAIR: animacao.play("Cair")
+		State.DANO: animacao.play("Dano")
+		State.MORTE: animacao.play("Morte")
